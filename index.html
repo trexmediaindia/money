@@ -30,6 +30,9 @@ textarea{width:100%;min-height:120px}
 .done .grow,.done b{text-decoration:line-through;color:var(--mut)}
 .tag{font-size:12px;color:var(--ok);border:1px solid var(--ok);border-radius:6px;padding:1px 6px;white-space:nowrap}
 .bad{color:var(--bad)}
+.ok{color:var(--ok)}
+.sheet{position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:5;display:flex;align-items:flex-end;justify-content:center}
+.sheetcard{background:var(--bg);width:100%;max-width:720px;max-height:88vh;overflow:auto;border-radius:16px 16px 0 0;padding:14px 14px calc(20px + env(safe-area-inset-bottom))}
 .add{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
 .add input[name=label],.add input[name=name]{flex:1 1 140px}
 .add input[type=number]{width:110px}
@@ -43,7 +46,7 @@ nav button.on{color:var(--tx);font-weight:600}
 .shots button{position:absolute;top:4px;right:4px}
 .box{max-width:380px;margin:12vh auto;display:grid;gap:10px}
 .empty{color:var(--mut);padding:12px 0;font-size:14px}
-#toast{position:fixed;left:50%;bottom:76px;transform:translateX(-50%);background:var(--tx);color:var(--bg);padding:8px 14px;border-radius:8px;font-size:14px;display:none;max-width:90vw}
+#toast{position:fixed;left:50%;bottom:76px;transform:translateX(-50%);background:var(--tx);color:var(--bg);padding:8px 14px;border-radius:8px;font-size:14px;display:none;max-width:90vw;z-index:9}
 </style>
 </head>
 <body>
@@ -59,6 +62,10 @@ const fmt=d=>new Date(d+'T00:00').toLocaleDateString('en-IN',{day:'numeric',mont
 const sum=a=>a.reduce((s,x)=>s+Number(x.data.amount||0),0);
 const byDue=(a,b)=>(a.data.due||'9999').localeCompare(b.data.due||'9999')||(a.data.ord??999)-(b.data.ord??999)||a.created_at.localeCompare(b.created_at);
 const kids=id=>({ins:items.filter(x=>x.parent===id&&x.kind==='in'),outs:items.filter(x=>x.parent===id&&x.kind==='out')});
+const pays=it=>it.data.pays||(it.data.done?[{id:'p0',amt:Number(it.data.amount||0),on:it.data.doneOn||''}]:[]);
+const paid=it=>pays(it).reduce((s,p)=>s+Number(p.amt||0),0);
+const rem=it=>Math.max(0,Number(it.data.amount||0)-paid(it));
+const pend=()=>{try{return JSON.parse(localStorage.getItem('trex_fill'))}catch(e){return null}};
 let sb,items=[],shots=[],view={tab:'home',pid:null},cfg=null;
 
 function toast(m){const t=document.getElementById('toast');t.textContent=m;t.style.display='block';clearTimeout(toast.t);toast.t=setTimeout(()=>t.style.display='none',3500)}
@@ -68,6 +75,13 @@ if(location.hash.startsWith('#setup=')){
   try{cfg=JSON.parse(atob(decodeURIComponent(location.hash.slice(7))));localStorage.setItem('trex_cfg',JSON.stringify(cfg))}catch(e){}
   history.replaceState(null,'',location.pathname);
 }
+
+if(location.hash.startsWith('#fill=')){
+  try{const l=JSON.parse(atob(decodeURIComponent(location.hash.slice(6))));if(Array.isArray(l))localStorage.setItem('trex_fill',JSON.stringify(l))}catch(e){}
+  history.replaceState(null,'',location.pathname);
+}
+
+addEventListener('hashchange',()=>{if(/^#(fill|setup)=/.test(location.hash))location.reload()});
 
 async function boot(){
   if(!window.supabase){app.innerHTML=`<div class="box"><p>Could not load the app. Check your internet and try again.</p><button data-act="reload">Try again</button></div>`;return}
@@ -108,6 +122,28 @@ async function upd(id,patch,quiet){
   if(error){it.data=old;toast(error.message);draw()}
 }
 
+function savePays(id,list){
+  const it=items.find(x=>x.id===id);if(!it)return;
+  const a=Number(it.data.amount||0),p=list.reduce((s,x)=>s+Number(x.amt||0),0);
+  return upd(id,{pays:list,done:a>0&&p>=a});
+}
+
+async function applyFill(list){
+  const used=new Set(),cnt={},ins=[];let n=0;
+  for(const e of list){
+    if(!Array.isArray(e)||!['in','out','fixed'].includes(e[0]))continue;
+    const kind=e[0],label=String(e[1]||'').slice(0,80),amount=Math.round(Number(e[2])||0),due=/^\d{4}-\d\d-\d\d$/.test(e[3]||'')?e[3]:'',alt=e[4];
+    const o=cnt[kind]=(cnt[kind]??-1)+1;
+    const c=items.filter(x=>x.kind===kind&&!x.parent&&!used.has(x.id)&&(x.data.label===label||x.data.label===alt));
+    const it=c.find(x=>x.data.ord===o)||c[0];
+    if(it){used.add(it.id);if(!Number(it.data.amount)){await upd(it.id,{amount,label},true);n++}}
+    else ins.push({kind,data:kind==='fixed'?{label,amount}:{label,amount,due,done:false,ord:o}});
+  }
+  if(ins.length){const {error}=await sb.from('items').insert(ins);if(error)return toast(error.message)}
+  await load();
+  toast('Filled in '+n+' amounts'+(ins.length?', added '+ins.length+' new':'')+'.');
+}
+
 async function del(id){
   if(!confirm('Delete this?'))return;
   const {error}=await sb.from('items').delete().or(`id.eq.${id},parent.eq.${id}`);
@@ -145,25 +181,38 @@ async function addShots(files){
 
 function row(it,cover){
   const d=it.data,p=!view.pid&&it.parent&&items.find(x=>x.id===it.parent);
-  const late=!d.done&&d.due&&d.due<today();
-  return `<div class="row ${d.done?'done':''}"><div class="grow"><div>${esc(d.label)}</div><div class="sub">${p?esc(p.data.name)+' · ':''}<span data-act="due" data-id="${it.id}" role="button" tabindex="0" style="cursor:pointer;text-decoration:underline dotted" title="Tap to change date">${d.due?fmt(d.due):'no date'}</span>${late?' · <span class="bad">late</span>':''}</div></div>${cover?'<span class="tag">can pay now</span>':''}<b data-act="amt" data-id="${it.id}" role="button" tabindex="0" style="cursor:pointer" title="Tap to change">${rs(d.amount)}</b><button data-act="toggle" data-id="${it.id}">${d.done?'Undo':it.kind==='in'?'Received':'Paid'}</button><button class="x" data-act="del" data-id="${it.id}" aria-label="Delete">×</button></div>`;
+  const late=!d.done&&d.due&&d.due<today(),pd=paid(it),inn=it.kind==='in';
+  const part=pd>0&&!d.done?` · ${inn?'got':'paid'} ${rs(pd)}, ${rs(rem(it))} left`:'';
+  return `<div class="row ${d.done?'done':''}"><div class="grow"><div>${esc(d.label)}</div><div class="sub">${p?esc(p.data.name)+' · ':''}<span data-act="due" data-id="${it.id}" role="button" tabindex="0" style="cursor:pointer;text-decoration:underline dotted" title="Tap to change date">${d.due?fmt(d.due):'no date'}</span>${late?' · <span class="bad">late</span>':''}${part}</div></div>${cover?'<span class="tag">can pay now</span>':''}<b data-act="amt" data-id="${it.id}" role="button" tabindex="0" style="cursor:pointer" title="Tap to change">${rs(d.amount)}</b><button data-act="sheet" data-id="${it.id}">${d.done?'History':inn?'Receive':'Pay'}</button><button class="x" data-act="del" data-id="${it.id}" aria-label="Delete">×</button></div>`;
+}
+
+function sheet(it){
+  const d=it.data,inn=it.kind==='in',ps=pays(it);
+  return `<div class="sheet" data-act="shut"><div class="sheetcard"><header><h1>${esc(d.label)}</h1><button data-act="close">Close</button></header>
+  <div class="cards"><div class="card"><small>Total</small><b>${rs(d.amount)}</b></div><div class="card"><small>${inn?'Received':'Paid'}</small><b>${rs(paid(it))}</b></div><div class="card"><small>Left</small><b>${rs(rem(it))}</b></div></div>
+  <h2>${inn?'Add money received':'Add a payment'}</h2><form data-form="pay" class="add"><input name="amt" type="number" min="1" step="1" placeholder="₹" value="${rem(it)||''}" required aria-label="Amount"><input name="on" type="date" value="${today()}" aria-label="Date"><button class="main">Save</button></form>
+  <div class="sub" style="margin-top:6px">Change the amount to record a part payment.</div>
+  <h2>History</h2><div class="list">${ps.map(p=>`<div class="row"><input class="grow" type="date" data-pay="${esc(p.id)}" data-k="on" value="${esc(p.on)}" aria-label="Date"><input type="number" min="1" step="1" data-pay="${esc(p.id)}" data-k="amt" value="${Number(p.amt)||0}" aria-label="Amount" style="width:110px"><button class="x" data-act="delpay" data-id="${esc(p.id)}" aria-label="Delete">×</button></div>`).join('')||'<div class="empty">Nothing yet.</div>'}</div>
+  ${ps.length?'<div class="sub" style="margin-top:6px">Change a date or amount here to correct it.</div>':''}</div></div>`;
 }
 
 const addForm=(kind,ph)=>`<form data-form="${kind}" class="add"><input name="label" placeholder="${ph}" required><input name="amount" type="number" min="1" step="1" placeholder="₹" required><input name="due" type="date" aria-label="Due date"><button>Add</button></form>`;
 
 function home(){
   const ins=items.filter(x=>x.kind==='in'),outs=items.filter(x=>x.kind==='out');
-  const open=a=>a.filter(x=>!x.data.done).sort(byDue),closed=a=>a.filter(x=>x.data.done);
-  const cash=sum(closed(ins))-sum(closed(outs));
-  let left=cash,stop=false;
-  const pay=open(outs).map(it=>{const a=Number(it.data.amount);let c=false;if(a>0){if(!stop&&left>=a){c=true;left-=a}else stop=true}return row(it,c)}).join('');
+  const open=a=>a.filter(x=>!x.data.done).sort(byDue);
+  const tot=a=>a.reduce((s,x)=>s+paid(x),0),left=a=>a.reduce((s,x)=>s+rem(x),0);
+  const cash=tot(ins)-tot(outs);
+  let l=cash,stop=false;
+  const pay=open(outs).map(it=>{const a=rem(it);let c=false;if(a>0){if(!stop&&l>=a){c=true;l-=a}else stop=true}return row(it,c)}).join('');
   const come=open(ins).map(it=>row(it)).join('');
-  const old=[...closed(ins),...closed(outs)];
-  return `<div class="cards"><div class="card"><small>Cash in hand</small><b>${rs(cash)}</b></div><div class="card"><small>You owe</small><b>${rs(sum(open(outs)))}</b></div><div class="card"><small>Owed to you</small><b>${rs(sum(open(ins)))}</b></div></div>
-  ${items.length?'':'<p class="empty">Nothing here yet. <button data-act="seed">Load my December list (amounts at ₹0)</button></p>'}
+  const hist=[...ins,...outs].flatMap(it=>pays(it).map(p=>({it,p}))).sort((a,b)=>(b.p.on||'').localeCompare(a.p.on||''));
+  const pf=pend();
+  return `<div class="cards"><div class="card"><small>Cash in hand</small><b>${rs(cash)}</b></div><div class="card"><small>You owe</small><b>${rs(left(outs))}</b></div><div class="card"><small>Owed to you</small><b>${rs(left(ins))}</b></div></div>
+  ${pf?`<div class="card" style="margin-top:10px"><div style="margin-bottom:8px">Fill in ${pf.length} saved amounts from your December list?</div><button class="main" data-act="fill">Fill in</button> <button data-act="nofill">Not now</button></div>`:items.length?'':'<p class="empty">Nothing here yet.</p>'}
   <h2>To pay</h2><div class="list">${pay||'<div class="empty">Nothing to pay.</div>'}</div>${addForm('out','Who to pay')}
   <h2>Coming in</h2><div class="list">${come||'<div class="empty">Nothing expected.</div>'}</div>${addForm('in','Who is paying')}
-  ${old.length?`<details ${view.old?'open':''} style="margin-top:22px"><summary>Paid and received (${old.length})</summary><div class="list" style="margin-top:8px">${old.map(it=>row(it)).join('')}</div></details>`:''}`;
+  ${hist.length?`<details ${view.old?'open':''} style="margin-top:22px"><summary>History (${hist.length})</summary><div class="list" style="margin-top:8px">${hist.map(({it,p})=>`<div class="row" data-act="sheet" data-id="${it.id}" role="button" tabindex="0" style="cursor:pointer"><div class="grow"><div>${esc(it.data.label)}</div><div class="sub">${p.on?fmt(p.on):'no date'} · ${it.kind==='in'?'received':'paid'}${it.data.done?'':' · part'}</div></div><b class="${it.kind==='in'?'ok':'bad'}">${it.kind==='in'?'+':'−'}${rs(p.amt)}</b></div>`).join('')}</div></details>`:''}`;
 }
 
 function projects(){
@@ -176,7 +225,7 @@ const shotsHtml=()=>shots.map(s=>`<div><img src="${esc(s.data.img)}" data-act="z
 function drawShots(){const el=document.getElementById('shots');if(el)el.innerHTML=shotsHtml()}
 
 function project(p){
-  const k=kids(p.id),deal=Number(p.data.deal||0),got=sum(k.ins.filter(x=>x.data.done)),cost=sum(k.outs);
+  const k=kids(p.id),deal=Number(p.data.deal||0),got=k.ins.reduce((s,x)=>s+paid(x),0),cost=sum(k.outs);
   return `<div class="cards"><div class="card"><small>Deal</small><b>${rs(deal)}</b></div><div class="card"><small>You keep</small><b>${rs(deal-cost)}</b></div><div class="card"><small>Still to collect</small><b>${rs(deal-got)}</b></div></div>
   <h2>Payments from client</h2><div class="list">${k.ins.sort(byDue).map(it=>row(it)).join('')||'<div class="empty">Add the advance and the balance.</div>'}</div>${addForm('in','Advance, balance…')}
   <h2>Costs</h2><div class="list">${k.outs.sort(byDue).map(it=>row(it)).join('')||'<div class="empty">Add each freelancer and travel.</div>'}</div>${addForm('out','Freelancer or cost')}
@@ -196,24 +245,15 @@ function fixed(){
 
 function draw(){
   const p=view.pid&&items.find(x=>x.id===view.pid);
+  const o=view.open&&items.find(x=>x.id===view.open);
   const body=p?project(p):view.tab==='projects'?projects():view.tab==='monthly'?fixed():home();
-  app.innerHTML=`<header><h1>${p?esc(p.data.name):'T-Rex Money'}</h1>${p?'<button data-act="back">Back</button>':'<button data-act="refresh">Refresh</button>'}</header>${body}<nav>${['home','projects','monthly'].map(t=>`<button data-act="tab" data-id="${t}" class="${!p&&view.tab===t?'on':''}">${t[0].toUpperCase()+t.slice(1)}</button>`).join('')}</nav>`;
-}
-
-async function seed(){
-  const o=[['Rent','2026-12-17'],['Designers (2)'],['Arjya'],['Vidhaan'],['Rohan'],['Ved'],['Pratik'],['Rajveer'],['Yuvraj']];
-  const i=[['JK','2026-12-21'],['Vanaghotra advance','2026-12-21'],['Cabal advance','2026-12-21'],['JHPL','2026-12-21'],['Bastian','2026-12-22'],['SortMyScene','2026-12-31'],['commun','2026-12-31'],['Half n Half','2026-12-31'],['Pandora','2026-12-31'],['SortMyScene','2027-01-01'],['commun','2027-01-01'],['Cypher','2027-01-01'],['Vanaghotra advance, rest'],['Vanaghotra balance'],['JK balance'],['Manas Gandhi'],['JHPL balance']];
-  const f=[['Rent'],['Designer 1'],['Designer 2'],['Software'],['Internet, help, furniture'],['My pay']];
-  const mk=(kind,a)=>a.map(([label,due],n)=>({kind,data:kind==='fixed'?{label,amount:0}:{label,amount:0,due:due||'',done:false,ord:n}}));
-  const {error}=await sb.from('items').insert([...mk('out',o),...mk('in',i),...mk('fixed',f)]);
-  if(error)return toast(error.message);
-  await load();
-  toast('Loaded with every amount at ₹0. Tap an amount to fill it in.');
+  app.innerHTML=`<header><h1>${p?esc(p.data.name):'T-Rex Money'}</h1>${p?'<button data-act="back">Back</button>':'<button data-act="refresh">Refresh</button>'}</header>${body}<nav>${['home','projects','monthly'].map(t=>`<button data-act="tab" data-id="${t}" class="${!p&&view.tab===t?'on':''}">${t[0].toUpperCase()+t.slice(1)}</button>`).join('')}</nav>${o?sheet(o):''}`;
 }
 
 document.addEventListener('click',async e=>{
   const b=e.target.closest('[data-act]');if(!b)return;
   const {act,id}=b.dataset;
+  if(act==='shut'){if(e.target===b){view.open=null;draw()}return}
   if(act==='tab'){view={tab:id,pid:null,old:view.old};draw()}
   else if(act==='back'){view.pid=null;draw()}
   else if(act==='refresh')load();
@@ -223,12 +263,20 @@ document.addEventListener('click',async e=>{
     const {data}=await sb.from('items').select('*').eq('kind','shot').eq('parent',id).order('created_at');
     if(view.pid===id){shots=data||[];drawShots()}
   }
-  else if(act==='toggle'){const it=items.find(x=>x.id===id);if(it)upd(id,{done:!it.data.done,doneOn:today()})}
+  else if(act==='sheet'){view.open=id;draw()}
+  else if(act==='close'){view.open=null;draw()}
+  else if(act==='delpay'){
+    const it=items.find(x=>x.id===view.open);if(!it||!confirm('Delete this entry?'))return;
+    savePays(it.id,pays(it).filter(p=>p.id!==id));
+  }
+  else if(act==='fill'){const l=pend();localStorage.removeItem('trex_fill');if(l)await applyFill(l)}
+  else if(act==='nofill'){localStorage.removeItem('trex_fill');draw()}
   else if(act==='amt'){
     const it=items.find(x=>x.id===id);if(!it)return;
     const v=prompt('Amount in ₹ for '+it.data.label,it.data.amount||'');if(v===null)return;
     const n=Number(v.replace(/[^\d.]/g,''));if(!isFinite(n))return toast('Enter a number');
-    upd(id,{amount:Math.round(n)});
+    const a=Math.round(n);
+    if(it.kind==='fixed')upd(id,{amount:a});else upd(id,{amount:a,pays:pays(it),done:a>0&&paid(it)>=a});
   }
   else if(act==='due'){
     const it=items.find(x=>x.id===id);if(!it)return;
@@ -237,7 +285,6 @@ document.addEventListener('click',async e=>{
   }
   else if(act==='del')del(id);
   else if(act==='zoom')b.parentElement.classList.toggle('big');
-  else if(act==='seed')seed();
   else if(act==='month'){
     const fs=items.filter(x=>x.kind==='fixed');
     if(!fs.length)return toast('Add fixed costs first');
@@ -267,6 +314,10 @@ document.addEventListener('submit',async e=>{
   if(k==='setup'){cfg={url:v.url.trim(),key:v.key.trim()};localStorage.setItem('trex_cfg',JSON.stringify(cfg));boot()}
   else if(k==='login'){const {error}=await sb.auth.signInWithPassword({email:v.email.trim(),password:v.password});if(error)return toast(error.message);boot()}
   else if(k==='in'||k==='out')await add(k,{label:v.label.trim(),amount:Number(v.amount),due:v.due||'',done:false},view.pid);
+  else if(k==='pay'){
+    const it=items.find(x=>x.id===view.open);
+    if(it)await savePays(it.id,[...pays(it),{id:Date.now().toString(36),amt:Math.round(Number(v.amt)),on:v.on||today()}]);
+  }
   else if(k==='project')await add('project',{name:v.name.trim(),deal:Number(v.deal),date:v.date||'',notes:''});
   else if(k==='fixed')await add('fixed',{label:v.label.trim(),amount:Number(v.amount)});
   }finally{f.busy=false}
@@ -274,6 +325,12 @@ document.addEventListener('submit',async e=>{
 
 document.addEventListener('change',e=>{
   if(e.target.dataset.due)upd(e.target.dataset.due,{due:e.target.value});
+  if(e.target.dataset.pay&&view.open){
+    const it=items.find(x=>x.id===view.open),k=e.target.dataset.k;if(!it)return;
+    const val=k==='amt'?Math.round(Number(e.target.value)):e.target.value;
+    if(k==='amt'&&!(val>0)){toast('Enter an amount');return draw()}
+    savePays(it.id,pays(it).map(p=>p.id===e.target.dataset.pay?{...p,[k]:val}:p));
+  }
   if(e.target.id==='notes'&&view.pid)upd(view.pid,{notes:e.target.value},true);
   if(e.target.id==='shotfile')addShots([...e.target.files]);
 });
@@ -293,7 +350,7 @@ document.addEventListener('paste',e=>{
 });
 
 document.addEventListener('visibilitychange',()=>{
-  if(document.hidden||!sb||view.pid||!document.querySelector('nav'))return;
+  if(document.hidden||!sb||view.pid||view.open||!document.querySelector('nav'))return;
   if([...document.querySelectorAll('form input')].some(i=>i.type!=='date'&&i.value))return;
   load();
 });

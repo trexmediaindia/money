@@ -146,7 +146,7 @@ async function addShots(files){
 function row(it,cover){
   const d=it.data,p=!view.pid&&it.parent&&items.find(x=>x.id===it.parent);
   const late=!d.done&&d.due&&d.due<today();
-  return `<div class="row ${d.done?'done':''}"><div class="grow"><div>${esc(d.label)}</div><div class="sub">${p?esc(p.data.name)+' · ':''}${d.due?fmt(d.due):'no date'}${late?' · <span class="bad">late</span>':''}</div></div>${cover?'<span class="tag">can pay now</span>':''}<b data-act="amt" data-id="${it.id}" role="button" tabindex="0" style="cursor:pointer" title="Tap to change">${rs(d.amount)}</b><button data-act="toggle" data-id="${it.id}">${d.done?'Undo':it.kind==='in'?'Received':'Paid'}</button><button class="x" data-act="del" data-id="${it.id}" aria-label="Delete">×</button></div>`;
+  return `<div class="row ${d.done?'done':''}"><div class="grow"><div>${esc(d.label)}</div><div class="sub">${p?esc(p.data.name)+' · ':''}<span data-act="due" data-id="${it.id}" role="button" tabindex="0" style="cursor:pointer;text-decoration:underline dotted" title="Tap to change date">${d.due?fmt(d.due):'no date'}</span>${late?' · <span class="bad">late</span>':''}</div></div>${cover?'<span class="tag">can pay now</span>':''}<b data-act="amt" data-id="${it.id}" role="button" tabindex="0" style="cursor:pointer" title="Tap to change">${rs(d.amount)}</b><button data-act="toggle" data-id="${it.id}">${d.done?'Undo':it.kind==='in'?'Received':'Paid'}</button><button class="x" data-act="del" data-id="${it.id}" aria-label="Delete">×</button></div>`;
 }
 
 const addForm=(kind,ph)=>`<form data-form="${kind}" class="add"><input name="label" placeholder="${ph}" required><input name="amount" type="number" min="1" step="1" placeholder="₹" required><input name="due" type="date" aria-label="Due date"><button>Add</button></form>`;
@@ -230,6 +230,11 @@ document.addEventListener('click',async e=>{
     const n=Number(v.replace(/[^\d.]/g,''));if(!isFinite(n))return toast('Enter a number');
     upd(id,{amount:Math.round(n)});
   }
+  else if(act==='due'){
+    const it=items.find(x=>x.id===id);if(!it)return;
+    const i=document.createElement('input');i.type='date';i.value=it.data.due||'';i.dataset.due=id;i.style.padding='2px 6px';
+    b.replaceWith(i);i.focus();try{i.showPicker()}catch(err){}
+  }
   else if(act==='del')del(id);
   else if(act==='zoom')b.parentElement.classList.toggle('big');
   else if(act==='seed')seed();
@@ -268,6 +273,7 @@ document.addEventListener('submit',async e=>{
 });
 
 document.addEventListener('change',e=>{
+  if(e.target.dataset.due)upd(e.target.dataset.due,{due:e.target.value});
   if(e.target.id==='notes'&&view.pid)upd(view.pid,{notes:e.target.value},true);
   if(e.target.id==='shotfile')addShots([...e.target.files]);
 });
@@ -277,6 +283,8 @@ document.addEventListener('input',e=>{
   const pid=view.pid,val=e.target.value;
   clearTimeout(upd.t);upd.t=setTimeout(()=>upd(pid,{notes:val},true),1200);
 });
+
+document.addEventListener('focusout',e=>{if(e.target.dataset&&e.target.dataset.due)setTimeout(()=>{if(!document.querySelector('input[data-due]:focus'))draw()},200)});
 
 document.addEventListener('paste',e=>{
   if(!view.pid)return;

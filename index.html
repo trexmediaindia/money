@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>T-Rex Money</title>
+<style>
+:root{--bg:#f5f5f2;--card:#fff;--tx:#171717;--mut:#6d6d6d;--line:#e2e2dd;--ok:#1a7f4b;--bad:#c0392b}
+@media(prefers-color-scheme:dark){:root{--bg:#111;--card:#1b1b1b;--tx:#eee;--mut:#999;--line:#2d2d2d;--ok:#5cc890;--bad:#ff8273}}
+*{box-sizing:border-box}
+body{margin:0;font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--tx)}
+main{max-width:720px;margin:0 auto;padding:14px 14px 96px}
+header{display:flex;align-items:center;gap:8px;margin-bottom:12px}
+h1{font-size:20px;margin:0;flex:1}
+h2{font-size:16px;margin:22px 0 6px}
+button{font:inherit;font-size:14px;padding:7px 12px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--tx);cursor:pointer}
+button.main{background:var(--tx);color:var(--bg);border-color:var(--tx)}
+button.x{border:0;background:none;color:var(--mut);padding:4px 6px;font-size:18px}
+input,textarea{font:inherit;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--tx);min-width:0}
+textarea{width:100%;min-height:120px}
+.cards{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:10px 12px}
+.card small{color:var(--mut);display:block}
+.card b{font-size:18px}
+.list{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:0 12px}
+.row{display:flex;align-items:center;gap:8px;padding:10px 0;border-bottom:1px solid var(--line)}
+.row:last-child{border-bottom:0}
+.grow{flex:1;min-width:0}
+.sub{font-size:13px;color:var(--mut)}
+.done .grow,.done b{text-decoration:line-through;color:var(--mut)}
+.tag{font-size:12px;color:var(--ok);border:1px solid var(--ok);border-radius:6px;padding:1px 6px;white-space:nowrap}
+.bad{color:var(--bad)}
+.add{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.add input[name=label],.add input[name=name]{flex:1 1 140px}
+.add input[type=number]{width:110px}
+nav{position:fixed;bottom:0;left:0;right:0;display:flex;background:var(--card);border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom)}
+nav button{flex:1;border:0;border-radius:0;padding:14px 0;background:none;color:var(--mut)}
+nav button.on{color:var(--tx);font-weight:600}
+.shots{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:8px}
+.shots div{position:relative}
+.shots div.big{grid-column:1/-1}
+.shots img{width:100%;border-radius:8px;border:1px solid var(--line);display:block;cursor:pointer}
+.shots button{position:absolute;top:4px;right:4px}
+.box{max-width:380px;margin:12vh auto;display:grid;gap:10px}
+.empty{color:var(--mut);padding:12px 0;font-size:14px}
+#toast{position:fixed;left:50%;bottom:76px;transform:translateX(-50%);background:var(--tx);color:var(--bg);padding:8px 14px;border-radius:8px;font-size:14px;display:none;max-width:90vw}
+</style>
+</head>
+<body>
+<main id="app"></main>
+<div id="toast" role="status"></div>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script>
+const app=document.getElementById('app');
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const rs=n=>(n<0?'-':'')+'₹'+Math.abs(Math.round(n||0)).toLocaleString('en-IN');
+const today=()=>{const d=new Date();d.setMinutes(d.getMinutes()-d.getTimezoneOffset());return d.toISOString().slice(0,10)};
+const fmt=d=>new Date(d+'T00:00').toLocaleDateString('en-IN',{day:'numeric',month:'short'});
+const sum=a=>a.reduce((s,x)=>s+Number(x.data.amount||0),0);
+const byDue=(a,b)=>(a.data.due||'9999').localeCompare(b.data.due||'9999')||(a.data.ord??999)-(b.data.ord??999)||a.created_at.localeCompare(b.created_at);
+const kids=id=>({ins:items.filter(x=>x.parent===id&&x.kind==='in'),outs:items.filter(x=>x.parent===id&&x.kind==='out')});
+let sb,items=[],shots=[],view={tab:'home',pid:null},cfg=null;
+
+function toast(m){const t=document.getElementById('toast');t.textContent=m;t.style.display='block';clearTimeout(toast.t);toast.t=setTimeout(()=>t.style.display='none',3500)}
+
+try{cfg=JSON.parse(localStorage.getItem('trex_cfg'))}catch(e){}
+if(location.hash.startsWith('#setup=')){
+  try{cfg=JSON.parse(atob(decodeURIComponent(location.hash.slice(7))));localStorage.setItem('trex_cfg',JSON.stringify(cfg))}catch(e){}
+  history.replaceState(null,'',location.pathname);
+}
+
+async function boot(){
+  if(!window.supabase){app.innerHTML=`<div class="box"><p>Could not load the app. Check your internet and try again.</p><button data-act="reload">Try again</button></div>`;return}
+  if(!cfg||!cfg.url||!cfg.key){
+    app.innerHTML=`<form class="box" data-form="setup"><h1>T-Rex Money setup</h1><input name="url" placeholder="Supabase project URL" required><input name="key" placeholder="Publishable key" required><button class="main">Save</button></form>`;
+    return;
+  }
+  try{sb=supabase.createClient(cfg.url,cfg.key)}catch(e){localStorage.removeItem('trex_cfg');cfg=null;toast('Those keys did not work');return boot()}
+  const {data}=await sb.auth.getSession();
+  if(!data.session){
+    app.innerHTML=`<form class="box" data-form="login"><h1>T-Rex Money</h1><input name="email" type="email" placeholder="Email" required><input name="password" type="password" placeholder="Password" required><button class="main">Sign in</button><button type="button" data-act="reset">Change database keys</button></form>`;
+    return;
+  }
+  await load();
+}
+
+async function load(){
+  const {data,error}=await sb.from('items').select('*').neq('kind','shot').order('created_at');
+  if(error){
+    toast(error.message);
+    if(!document.querySelector('nav'))app.innerHTML=`<div class="box"><p>Could not load: ${esc(error.message)}</p><button data-act="refresh">Try again</button><button data-act="out">Sign out</button></div>`;
+    return;
+  }
+  items=data;draw();
+}
+
+async function add(kind,data,parent){
+  const {data:row,error}=await sb.from('items').insert({kind,data,parent:parent||null}).select().single();
+  if(error)return toast(error.message);
+  if(kind==='shot'){if(view.pid===parent){shots.push(row);drawShots()}}else{items.push(row);draw()}
+}
+
+async function upd(id,patch,quiet){
+  const it=items.find(x=>x.id===id);if(!it)return;
+  const old=it.data;it.data={...old,...patch};
+  if(!quiet)draw();
+  const {error}=await sb.from('items').update({data:it.data}).eq('id',id);
+  if(error){it.data=old;toast(error.message);draw()}
+}
+
+async function del(id){
+  if(!confirm('Delete this?'))return;
+  const {error}=await sb.from('items').delete().or(`id.eq.${id},parent.eq.${id}`);
+  if(error)return toast(error.message);
+  if(shots.some(s=>s.id===id)){shots=shots.filter(s=>s.id!==id);drawShots();return}
+  items=items.filter(x=>x.id!==id&&x.parent!==id);
+  if(view.pid===id)view.pid=null;
+  draw();
+}
+
+function shrink(file){
+  return new Promise((res,rej)=>{
+    const img=new Image();
+    img.onload=()=>{
+      const s=Math.min(1,1400/Math.max(img.width,img.height));
+      const c=document.createElement('canvas');
+      c.width=Math.round(img.width*s);c.height=Math.round(img.height*s);
+      c.getContext('2d').drawImage(img,0,0,c.width,c.height);
+      URL.revokeObjectURL(img.src);
+      res(c.toDataURL('image/jpeg',0.72));
+    };
+    img.onerror=rej;
+    img.src=URL.createObjectURL(file);
+  });
+}
+
+async function addShots(files){
+  const pid=view.pid;
+  for(const f of files){
+    if(!f.type.startsWith('image/'))continue;
+    try{await add('shot',{img:await shrink(f)},pid)}catch(e){toast('Could not read that image')}
+  }
+  const i=document.getElementById('shotfile');if(i)i.value='';
+}
+
+function row(it,cover){
+  const d=it.data,p=!view.pid&&it.parent&&items.find(x=>x.id===it.parent);
+  const late=!d.done&&d.due&&d.due<today();
+  return `<div class="row ${d.done?'done':''}"><div class="grow"><div>${esc(d.label)}</div><div class="sub">${p?esc(p.data.name)+' · ':''}${d.due?fmt(d.due):'no date'}${late?' · <span class="bad">late</span>':''}</div></div>${cover?'<span class="tag">can pay now</span>':''}<b data-act="amt" data-id="${it.id}" role="button" tabindex="0" style="cursor:pointer" title="Tap to change">${rs(d.amount)}</b><button data-act="toggle" data-id="${it.id}">${d.done?'Undo':it.kind==='in'?'Received':'Paid'}</button><button class="x" data-act="del" data-id="${it.id}" aria-label="Delete">×</button></div>`;
+}
+
+const addForm=(kind,ph)=>`<form data-form="${kind}" class="add"><input name="label" placeholder="${ph}" required><input name="amount" type="number" min="1" step="1" placeholder="₹" required><input name="due" type="date" aria-label="Due date"><button>Add</button></form>`;
+
+function home(){
+  const ins=items.filter(x=>x.kind==='in'),outs=items.filter(x=>x.kind==='out');
+  const open=a=>a.filter(x=>!x.data.done).sort(byDue),closed=a=>a.filter(x=>x.data.done);
+  const cash=sum(closed(ins))-sum(closed(outs));
+  let left=cash,stop=false;
+  const pay=open(outs).map(it=>{const a=Number(it.data.amount);let c=false;if(a>0){if(!stop&&left>=a){c=true;left-=a}else stop=true}return row(it,c)}).join('');
+  const come=open(ins).map(it=>row(it)).join('');
+  const old=[...closed(ins),...closed(outs)];
+  return `<div class="cards"><div class="card"><small>Cash in hand</small><b>${rs(cash)}</b></div><div class="card"><small>You owe</small><b>${rs(sum(open(outs)))}</b></div><div class="card"><small>Owed to you</small><b>${rs(sum(open(ins)))}</b></div></div>
+  ${items.length?'':'<p class="empty">Nothing here yet. <button data-act="seed">Load my December list (amounts at ₹0)</button></p>'}
+  <h2>To pay</h2><div class="list">${pay||'<div class="empty">Nothing to pay.</div>'}</div>${addForm('out','Who to pay')}
+  <h2>Coming in</h2><div class="list">${come||'<div class="empty">Nothing expected.</div>'}</div>${addForm('in','Who is paying')}
+  ${old.length?`<details ${view.old?'open':''} style="margin-top:22px"><summary>Paid and received (${old.length})</summary><div class="list" style="margin-top:8px">${old.map(it=>row(it)).join('')}</div></details>`:''}`;
+}
+
+function projects(){
+  const ps=items.filter(x=>x.kind==='project').sort((a,b)=>(b.data.date||'').localeCompare(a.data.date||''));
+  return `<div class="list">${ps.map(p=>{const c=sum(kids(p.id).outs);return `<div class="row" data-act="open" data-id="${p.id}" role="button" tabindex="0" style="cursor:pointer"><div class="grow"><div>${esc(p.data.name)}</div><div class="sub">${p.data.date?fmt(p.data.date)+' · ':''}deal ${rs(p.data.deal)} · costs ${rs(c)}</div></div><b>${rs(p.data.deal-c)}</b></div>`}).join('')||'<div class="empty">No projects yet.</div>'}</div>
+  <h2>New project or shoot</h2><form data-form="project" class="add"><input name="name" placeholder="Client or shoot name" required><input name="deal" type="number" min="0" step="1" placeholder="Deal ₹" required><input name="date" type="date" aria-label="Shoot date"><button>Add</button></form>`;
+}
+
+const shotsHtml=()=>shots.map(s=>`<div><img src="${esc(s.data.img)}" data-act="zoom" alt="Screenshot"><button data-act="del" data-id="${s.id}" aria-label="Delete screenshot">×</button></div>`).join('');
+function drawShots(){const el=document.getElementById('shots');if(el)el.innerHTML=shotsHtml()}
+
+function project(p){
+  const k=kids(p.id),deal=Number(p.data.deal||0),got=sum(k.ins.filter(x=>x.data.done)),cost=sum(k.outs);
+  return `<div class="cards"><div class="card"><small>Deal</small><b>${rs(deal)}</b></div><div class="card"><small>You keep</small><b>${rs(deal-cost)}</b></div><div class="card"><small>Still to collect</small><b>${rs(deal-got)}</b></div></div>
+  <h2>Payments from client</h2><div class="list">${k.ins.sort(byDue).map(it=>row(it)).join('')||'<div class="empty">Add the advance and the balance.</div>'}</div>${addForm('in','Advance, balance…')}
+  <h2>Costs</h2><div class="list">${k.outs.sort(byDue).map(it=>row(it)).join('')||'<div class="empty">Add each freelancer and travel.</div>'}</div>${addForm('out','Freelancer or cost')}
+  <h2>Notes</h2><textarea id="notes" placeholder="Paste quotes, chats, cost breakdowns…">${esc(p.data.notes)}</textarea>
+  <h2>Screenshots</h2><input type="file" id="shotfile" accept="image/*" multiple><div class="sub">On a laptop you can also paste a screenshot with Ctrl or Cmd+V.</div>
+  <div class="shots" id="shots">${shotsHtml()}</div>
+  <p style="margin-top:28px"><button data-act="del" data-id="${p.id}" class="bad">Delete project</button></p>`;
+}
+
+function fixed(){
+  const fs=items.filter(x=>x.kind==='fixed');
+  return `<h2>Monthly fixed costs: ${rs(sum(fs))}</h2><div class="list">${fs.map(f=>`<div class="row"><div class="grow">${esc(f.data.label)}</div><b data-act="amt" data-id="${f.id}" role="button" tabindex="0" style="cursor:pointer" title="Tap to change">${rs(f.data.amount)}</b><button class="x" data-act="del" data-id="${f.id}" aria-label="Delete">×</button></div>`).join('')||'<div class="empty">Add rent, salaries, software and your own pay.</div>'}</div>
+  <form data-form="fixed" class="add"><input name="label" placeholder="Rent, designer, my pay…" required><input name="amount" type="number" min="1" step="1" placeholder="₹" required><button>Add</button></form>
+  <p><button class="main" data-act="month">Add these to this month's To pay</button></p>
+  <h2>Settings</h2><p><button data-act="link">Copy setup link for another device</button> <button data-act="out">Sign out</button></p>`;
+}
+
+function draw(){
+  const p=view.pid&&items.find(x=>x.id===view.pid);
+  const body=p?project(p):view.tab==='projects'?projects():view.tab==='monthly'?fixed():home();
+  app.innerHTML=`<header><h1>${p?esc(p.data.name):'T-Rex Money'}</h1>${p?'<button data-act="back">Back</button>':'<button data-act="refresh">Refresh</button>'}</header>${body}<nav>${['home','projects','monthly'].map(t=>`<button data-act="tab" data-id="${t}" class="${!p&&view.tab===t?'on':''}">${t[0].toUpperCase()+t.slice(1)}</button>`).join('')}</nav>`;
+}
+
+async function seed(){
+  const o=[['Rent','2026-12-17'],['Designers (2)'],['Arjya'],['Vidhaan'],['Rohan'],['Ved'],['Pratik'],['Rajveer'],['Yuvraj']];
+  const i=[['JK','2026-12-21'],['Vanaghotra advance','2026-12-21'],['Cabal advance','2026-12-21'],['JHPL','2026-12-21'],['Bastian','2026-12-22'],['SortMyScene','2026-12-31'],['commun','2026-12-31'],['Half n Half','2026-12-31'],['Pandora','2026-12-31'],['SortMyScene','2027-01-01'],['commun','2027-01-01'],['Cypher','2027-01-01'],['Vanaghotra advance, rest'],['Vanaghotra balance'],['JK balance'],['Manas Gandhi'],['JHPL balance']];
+  const f=[['Rent'],['Designer 1'],['Designer 2'],['Software'],['Internet, help, furniture'],['My pay']];
+  const mk=(kind,a)=>a.map(([label,due],n)=>({kind,data:kind==='fixed'?{label,amount:0}:{label,amount:0,due:due||'',done:false,ord:n}}));
+  const {error}=await sb.from('items').insert([...mk('out',o),...mk('in',i),...mk('fixed',f)]);
+  if(error)return toast(error.message);
+  await load();
+  toast('Loaded with every amount at ₹0. Tap an amount to fill it in.');
+}
+
+document.addEventListener('click',async e=>{
+  const b=e.target.closest('[data-act]');if(!b)return;
+  const {act,id}=b.dataset;
+  if(act==='tab'){view={tab:id,pid:null,old:view.old};draw()}
+  else if(act==='back'){view.pid=null;draw()}
+  else if(act==='refresh')load();
+  else if(act==='reload')location.reload();
+  else if(act==='open'){
+    view.pid=id;shots=[];draw();window.scrollTo(0,0);
+    const {data}=await sb.from('items').select('*').eq('kind','shot').eq('parent',id).order('created_at');
+    if(view.pid===id){shots=data||[];drawShots()}
+  }
+  else if(act==='toggle'){const it=items.find(x=>x.id===id);if(it)upd(id,{done:!it.data.done,doneOn:today()})}
+  else if(act==='amt'){
+    const it=items.find(x=>x.id===id);if(!it)return;
+    const v=prompt('Amount in ₹ for '+it.data.label,it.data.amount||'');if(v===null)return;
+    const n=Number(v.replace(/[^\d.]/g,''));if(!isFinite(n))return toast('Enter a number');
+    upd(id,{amount:Math.round(n)});
+  }
+  else if(act==='del')del(id);
+  else if(act==='zoom')b.parentElement.classList.toggle('big');
+  else if(act==='seed')seed();
+  else if(act==='month'){
+    const fs=items.filter(x=>x.kind==='fixed');
+    if(!fs.length)return toast('Add fixed costs first');
+    if(!confirm('Add '+fs.length+' fixed costs to To pay?'))return;
+    const {error}=await sb.from('items').insert(fs.map((f,n)=>({kind:'out',data:{label:f.data.label,amount:f.data.amount,due:today(),done:false,ord:n}})));
+    if(error)return toast(error.message);
+    view.tab='home';load();
+  }
+  else if(act==='link'){
+    const u=location.origin+location.pathname+'#setup='+encodeURIComponent(btoa(JSON.stringify(cfg)));
+    try{await navigator.clipboard.writeText(u);toast('Link copied. Open it on the other device.')}catch(err){prompt('Copy this link',u)}
+  }
+  else if(act==='out'){await sb.auth.signOut();boot()}
+  else if(act==='reset'){localStorage.removeItem('trex_cfg');cfg=null;boot()}
+});
+
+document.addEventListener('toggle',e=>{if(e.target.matches&&e.target.matches('details'))view.old=e.target.open},true);
+
+document.addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target.matches('[role=button]'))e.target.click()});
+
+document.addEventListener('submit',async e=>{
+  const f=e.target.closest('form[data-form]');if(!f)return;
+  e.preventDefault();
+  if(f.busy)return;f.busy=true;
+  try{
+  const v=Object.fromEntries(new FormData(f)),k=f.dataset.form;
+  if(k==='setup'){cfg={url:v.url.trim(),key:v.key.trim()};localStorage.setItem('trex_cfg',JSON.stringify(cfg));boot()}
+  else if(k==='login'){const {error}=await sb.auth.signInWithPassword({email:v.email.trim(),password:v.password});if(error)return toast(error.message);boot()}
+  else if(k==='in'||k==='out')await add(k,{label:v.label.trim(),amount:Number(v.amount),due:v.due||'',done:false},view.pid);
+  else if(k==='project')await add('project',{name:v.name.trim(),deal:Number(v.deal),date:v.date||'',notes:''});
+  else if(k==='fixed')await add('fixed',{label:v.label.trim(),amount:Number(v.amount)});
+  }finally{f.busy=false}
+});
+
+document.addEventListener('change',e=>{
+  if(e.target.id==='notes'&&view.pid)upd(view.pid,{notes:e.target.value},true);
+  if(e.target.id==='shotfile')addShots([...e.target.files]);
+});
+
+document.addEventListener('input',e=>{
+  if(e.target.id!=='notes'||!view.pid)return;
+  const pid=view.pid,val=e.target.value;
+  clearTimeout(upd.t);upd.t=setTimeout(()=>upd(pid,{notes:val},true),1200);
+});
+
+document.addEventListener('paste',e=>{
+  if(!view.pid)return;
+  const fs=[...(e.clipboardData?.files||[])].filter(f=>f.type.startsWith('image/'));
+  if(fs.length){e.preventDefault();addShots(fs)}
+});
+
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden||!sb||view.pid||!document.querySelector('nav'))return;
+  if([...document.querySelectorAll('form input')].some(i=>i.type!=='date'&&i.value))return;
+  load();
+});
+
+boot();
+</script>
+</body>
+</html>
